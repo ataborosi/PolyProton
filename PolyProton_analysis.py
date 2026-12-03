@@ -38,6 +38,7 @@ cond_analysis_lam_list = [12]
 run_dry_analysis = True
 run_hyd_analysis = True
 run_cond_analysis = True
+run_collective_einstein = True
 
 # Dry equilibration protocol
 # "6-step" or "12-step"
@@ -61,7 +62,6 @@ msd_fit_end_ps = (cond_pr_ns if msd_fit_end_ns is None else msd_fit_end_ns) * 10
 
 # Conductivity calculation
 cond_temperature_K = 300.0
-
 
 # ====
 # Paths / Folders
@@ -662,67 +662,164 @@ def fit_msd_diffusion(msd_df):
 
 	return result
 
-def log_general_settings():
-	log_message("PolyProton analysis workflow")
-	log_message(f"\tpolymer = {polymer}")
-	log_message(f"\tchain_length = {chain_length}")
-	log_message(f"\tnum_chains = {num_chains}")
-	log_message(f"\tmix_chains = {mix_chains}")
-	log_message(f"\tbase_dir = {base_dir}")
-	log_message(f"\tsimulation_dir = {simulation_dir}")
-	log_message(f"\tanalysis_dir = {analysis_dir}")
-	log_message(f"\tframe_start = {frame_start}")
-	log_message(f"\tframe_stop = {frame_stop}")
-	log_message(f"\tframe_stride = {frame_stride}")
+def get_h3o_com_groups_from_first_model(pdb_file):
+	lines = [line for line in load_first_model_atom_lines(pdb_file) if is_atom_line(line)]
+	groups = []
+	current_group = []
+	previous_key = None
+	for idx, line in enumerate(lines):
+		if residue_name(line) != "H3O":
+			raise RuntimeError("H3O-only trajectory contains non-H3O resideus")
+		
+		key = (line[21], line[22:26], line[26], residue_name(line))
+		
+		if previous_key is not None and key != previous_key:
+			groups.append(current_group)
+			current_group = []
+		
+		current_group.append((idx, element_from_pdb_line(line).upper()))
 
-def log_dry_settings(system_tag, prmtop_file):
-	log_message("Dry analysis settings")
-	log_message(f"\tdry_eq_prot = {dry_eq_prot}")
-	log_message(f"\tsystem_tag = {system_tag}")
-	log_message(f"\tdry_eq_dir = {dry_eq_dir}")
-	log_message(f"\tdry_analysis_dir = {dry_analysis_dir}")
-	log_message(f"\tprmtop_file = {prmtop_file}")
-	log_message(f"\tdry_traj_file = {dry_traj_file}")
-	log_message(f"\tdry_restart_file = {dry_restart_file}")
-	log_message(f"\tdry_rdf_pairs = {dry_rdf_pairs}")
+		previous_key = key
+		
+	if current_group:
+		groups.append(current_group)
+	if not groups:
+		raise RuntimeError("No H3O residues found in H3O-only trajectory")
+	
+	indices = []
+	masses = []
+	for group in groups:
+		elements = [element for _, element in group]
+		if sorted(elements) != ["H", "H", "H", "O"]:
+			raise RuntimeError("Each H3O resideu must contains one O and three H atoms")
+		
+		indices.append([idx for idx, _ in group])
+		masses.append([molecular_weights[element] for element in elements])
+		
+	return (np.asarray(indices, dtype=int), np.asarray(masses, dtype=float))
 
-def log_hyd_settings(lam, lam_tag, prmtop_file, lam_md_dir, lam_analysis_dir):
-	log_message("Hydration analysis settings")
-	log_message(f"\tlambda = {lam}")
-	log_message(f"\tlam_tag = {lam_tag}")
-	log_message(f"\thyd_analysis_lam_list = {hyd_analysis_lam_list}")
-	log_message(f"\thyd_eq_dir = {hyd_eq_dir}")
-	log_message(f"\tlam_md_dir = {lam_md_dir}")
-	log_message(f"\tlam_analysis_dir = {lam_analysis_dir}")
-	log_message(f"\tprmtop_file = {prmtop_file}")
-	log_message(f"\thyd_traj_file = {hyd_traj_file}")
-	log_message(f"\thyd_restart_file = {hyd_restart_file}")
-	log_message(f"\thyd_rdf_pairs = {hyd_rdf_pairs}")
-	log_message(f"\twater_oo_cutoff = {water_oo_cutoff}")
+def calculate_collective_charge_msd(cation_positions, anion_positions, sample_dt_ps):
+	plus = np.asarray(cation_positions, dtype=float)
+	minus = np.asarray(anion_positions, dtype=float)
+	
+	if (plus.ndim != 3 or minus.ndim != 3 or plus.shape[2] != 3 or minus.shape[2] !=3):
+		raise ValueError("Ion coordinates must have shape (n_frames, n_ions, 3)")
+	
+	if plus.shape[0] != minus.shape[0] or plus.shape[0] < 2:
+		raise ValueError("Cation/anion trajectories require the same number of frames")
+	
+	if plus.shape[1] == 0 or minus.shape[1] == 0:
+		raise ValueError("Both charge species must have at least one site")
+	
+	if not (np.isfinite(plus).all() and np.isfinite(minus).all()):
+		raise ValueError("Non-finite ion positions encountered")
+	
+	m = (np.sum(plus - plus[0:1], axis=1) - np.sum(minus - minus[0:1], axis=1))
+	n_frames = len(m)
+	time_ps = np.arange(n_frames, dtype=float) * sample_dt_ps
+	
+	displacement_df = pd.DataFrame({
+		"frame": np.arange(n_frames),
+		"time_ps": time_ps,
+		"time_ns": time_ps / 1000.0,
+		"M_x_eA": m[:, 0],
+		"M_y_eA": m[:, 1],
+		"M_z_eA": m[:, 2],
+	})
+	
+	rows = []
+	for lag in range(n_frames):
+		if lag == 0:
+			xyz = np.zeros(3)
+		else:
+			delta = m[lag:] - m[:-lag]
+			xyz = np.mean(delta * delta, axis=0)
+		rows.append({
+			"lag_frame": lag,
+			"time_ps": time_ps[lag],
+			"time_ns": time_ps[lag] / 1000.0,
+			"charge_msd_total_e2A2": float(xyz.sum()),
+			"charge_msd_x_e2A2": float(xyz[0]),
+			"charge_msd_y_e2A2": float(xyz[1]),
+			"charge_msd_z_e2A2": float(xyz[2]),
+			"num_time_origins": n_frames - lag,
+		})
+	
+	return displacement_df, pd.DataFrame(rows)
 
-def log_cond_settings(lam, lam_tag, prmtop_file, lam_md_dir, lam_analysis_dir, nc_frame_dt_ps, sample_dt_ps):
-	log_message("Conductivity analysis settings")
-	log_message(f"\tlambda = {lam}")
-	log_message(f"\tlam_tag = {lam_tag}")
-	log_message(f"\tcond_analysis_lam_list = {cond_analysis_lam_list}")
-	log_message(f"\tcond_pr_dir = {cond_pr_dir}")
-	log_message(f"\tlam_md_dir = {lam_md_dir}")
-	log_message(f"\tlam_analysis_dir = {lam_analysis_dir}")
-	log_message(f"\tprmtop_file = {prmtop_file}")
-	log_message(f"\tcond_traj_file = {cond_traj_file}")
-	log_message(f"\tcond_restart_file = {cond_restart_file}")
-	log_message(f"\tcond_frame_start = {cond_frame_start}")
-	log_message(f"\tcond_frame_stop = {cond_frame_stop}")
-	log_message(f"\tcond_frame_stride = {cond_frame_stride}")
-	log_message(f"\tcond_pr_ns = {cond_pr_ns}")
-	log_message(f"\tcond_nc_frame_interval_ps = {nc_frame_dt_ps}")
-	log_message(f"\tcond_sample_interval_ps = {sample_dt_ps}")
-	log_message(f"\tmsd_fit_start_ps = {msd_fit_start_ps}")
-	log_message(f"\tmsd_fit_end_ps = {msd_fit_end_ps}")
-	log_message(f"\tcond_temperature_K = {cond_temperature_K}")
-	log_message(f"\th3o_s_residence_cutoff = {h3o_s_residence_cutoff}")
+def fit_collective_charge_msd(msd_df, volume_mean_A3, temperature_K, fit_start_ps, fit_end_ps):
+	if not np.isfinite(volume_mean_A3) or volume_mean_A3 <= 0:
+		raise ValueError("Mean simulation cell volume must be positive")
+	if not np.isfinite(temperature_K) or temperature_K <= 0:
+		raise ValueError("Temperature must be positive")
+	if not (np.isfinite(fit_start_ps) and np.isfinite(fit_end_ps) and fit_end_ps > fit_start_ps):
+		raise ValueError("Invalid fit windows")
 
+	fit_df = msd_df.loc[(msd_df["time_ps"] >= fit_start_ps) & (msd_df["time_ps"] <= fit_end_ps)]
+	
+	if len(fit_df) < 2:
+		raise RuntimeError("Not enough collective charge MSD points in fitting window")
+	
+	times = fit_df["time_ps"].to_numpy(dtype=float)
+	slopes = {}
+	for label in ("total", "x", "y", "z"):
+		slopes[label] = float(np.polyfit(times, fit_df[f"charge_msd_{label}_e2A2"], 1)[0])
+	
+	factor = (elementary_charge_C**2 * angstrom2_per_ps_to_m2_per_s / (boltzmann_J_K * temperature_K * volume_mean_A3 * angstrom3_to_m3))
+	sigma = {"total": factor * slopes["total"] / 6.0}
+	for axis in ("x", "y", "z"):
+		sigma[axis] = factor * slopes[axis] / 2.0
+	
+	return {
+		"fit_start_ps": fit_start_ps,
+		"fit_end_ps": fit_end_ps,
+		"num_fit_points": len(fit_df),
+		"min_time_origins_in_fit": int(fit_df["num_time_origins"].min()),
+		**{f"charge_slope_{k}_e2A2_ps": value for k, value in slopes.items()},
+		"sigma_E_S_m": sigma["total"],
+		"sigma_E_x_S_m": sigma["x"],
+		"sigma_E_y_S_m": sigma["y"],
+		"sigma_E_z_S_m": sigma["z"],		
+	}
 
+def fit_charge_site_self_diffusion(positions, sample_dt_ps, fit_start_ps, fit_end_ps):
+	positions = np.asarray(positions, dtype=float)
+	if (positions.ndim !=3 or positions.shape[1] == 0 or positions.shape[2] != 3):
+		raise ValueError("Expected a nonempty (n_frames, n_sites, 3) array")
+	if not np.isfinite(positions).all():
+		raise ValueError("Non-finite charge site positions encountered")
+	if not np.isfinite(sample_dt_ps) or sample_dt_ps <= 0:
+		raise ValueError("sample_dt_ps must be positive")
+	if not (np.isfinite(fit_start_ps) and np.isfinite(fit_end_ps) and fit_end_ps > fit_start_ps):
+		raise ValueError("Invalid fit window")
+	
+	lags = [lag for lag in range(positions.shape[0]) if fit_start_ps <= lag * sample_dt_ps <= fit_end_ps]
+	
+	if len(lags) < 2:
+		raise RuntimeError("Not enough self-MSD points in fitting window")
+	
+	msd_xyz = []
+	for lag in lags:
+		if lag == 0:
+			msd_xyz.append(np.zeros(3))
+		else:
+			delta=positions[lag:] - positions[:-lag]
+			msd_xyz.append(np.mean(delta * delta, axis=(0, 1)))
+	
+	msd_xyz = np.asarray(msd_xyz)
+	times = np.asarray(lags, dtype=float) * sample_dt_ps
+	slopes_xyz = np.array([np.polyfit(times, msd_xyz[:, k], 1)[0] for k in range(3)])
+	D_total = float(np.sum(slopes_xyz) / 6.0 * angstrom2_per_ps_to_m2_per_s)
+	
+	return {
+		"num_sites": positions.shape[1],
+		"num_fit_points": len(lags),
+		"D_total_m2_s": D_total,
+		"D_x_m2_s": float(slopes_xyz[0] / 2.0 * angstrom2_per_ps_to_m2_per_s),
+		"D_y_m2_s": float(slopes_xyz[1] / 2.0 * angstrom2_per_ps_to_m2_per_s),
+		"D_z_m2_s": float(slopes_xyz[2] / 2.0 * angstrom2_per_ps_to_m2_per_s),
+	}
+	
 def read_amber_control_value(input_file, key):
 	with open(input_file, "r", encoding="utf-8") as f:
 		lines = f.readlines()
@@ -801,6 +898,67 @@ def iter_pdb_frames(pdb_file):
 			np.asarray(current_positions, dtype=float),
 			None if current_box is None else current_box.copy()
 		)
+
+def log_general_settings():
+	log_message("PolyProton analysis workflow")
+	log_message(f"\tpolymer = {polymer}")
+	log_message(f"\tchain_length = {chain_length}")
+	log_message(f"\tnum_chains = {num_chains}")
+	log_message(f"\tmix_chains = {mix_chains}")
+	log_message(f"\tbase_dir = {base_dir}")
+	log_message(f"\tsimulation_dir = {simulation_dir}")
+	log_message(f"\tanalysis_dir = {analysis_dir}")
+	log_message(f"\tframe_start = {frame_start}")
+	log_message(f"\tframe_stop = {frame_stop}")
+	log_message(f"\tframe_stride = {frame_stride}")
+
+def log_dry_settings(system_tag, prmtop_file):
+	log_message("Dry analysis settings")
+	log_message(f"\tdry_eq_prot = {dry_eq_prot}")
+	log_message(f"\tsystem_tag = {system_tag}")
+	log_message(f"\tdry_eq_dir = {dry_eq_dir}")
+	log_message(f"\tdry_analysis_dir = {dry_analysis_dir}")
+	log_message(f"\tprmtop_file = {prmtop_file}")
+	log_message(f"\tdry_traj_file = {dry_traj_file}")
+	log_message(f"\tdry_restart_file = {dry_restart_file}")
+	log_message(f"\tdry_rdf_pairs = {dry_rdf_pairs}")
+
+def log_hyd_settings(lam, lam_tag, prmtop_file, lam_md_dir, lam_analysis_dir):
+	log_message("Hydration analysis settings")
+	log_message(f"\tlambda = {lam}")
+	log_message(f"\tlam_tag = {lam_tag}")
+	log_message(f"\thyd_analysis_lam_list = {hyd_analysis_lam_list}")
+	log_message(f"\thyd_eq_dir = {hyd_eq_dir}")
+	log_message(f"\tlam_md_dir = {lam_md_dir}")
+	log_message(f"\tlam_analysis_dir = {lam_analysis_dir}")
+	log_message(f"\tprmtop_file = {prmtop_file}")
+	log_message(f"\thyd_traj_file = {hyd_traj_file}")
+	log_message(f"\thyd_restart_file = {hyd_restart_file}")
+	log_message(f"\thyd_rdf_pairs = {hyd_rdf_pairs}")
+	log_message(f"\twater_oo_cutoff = {water_oo_cutoff}")
+
+def log_cond_settings(lam, lam_tag, prmtop_file, lam_md_dir, lam_analysis_dir, nc_frame_dt_ps, sample_dt_ps):
+	log_message("Conductivity analysis settings")
+	log_message(f"\tlambda = {lam}")
+	log_message(f"\tlam_tag = {lam_tag}")
+	log_message(f"\tcond_analysis_lam_list = {cond_analysis_lam_list}")
+	log_message(f"\tcond_pr_dir = {cond_pr_dir}")
+	log_message(f"\tlam_md_dir = {lam_md_dir}")
+	log_message(f"\tlam_analysis_dir = {lam_analysis_dir}")
+	log_message(f"\tprmtop_file = {prmtop_file}")
+	log_message(f"\tcond_traj_file = {cond_traj_file}")
+	log_message(f"\tcond_restart_file = {cond_restart_file}")
+	log_message(f"\tcond_frame_start = {cond_frame_start}")
+	log_message(f"\tcond_frame_stop = {cond_frame_stop}")
+	log_message(f"\tcond_frame_stride = {cond_frame_stride}")
+	log_message(f"\tcond_pr_ns = {cond_pr_ns}")
+	log_message(f"\tcond_nc_frame_interval_ps = {nc_frame_dt_ps}")
+	log_message(f"\tcond_sample_interval_ps = {sample_dt_ps}")
+	log_message(f"\tmsd_fit_start_ps = {msd_fit_start_ps}")
+	log_message(f"\tmsd_fit_end_ps = {msd_fit_end_ps}")
+	log_message(f"\tcond_temperature_K = {cond_temperature_K}")
+	log_message(f"\th3o_s_residence_cutoff = {h3o_s_residence_cutoff}")
+	log_message(f"\trun_collective_einstein = {run_collective_einstein}")
 
 # ====
 # Dry analysis classes
@@ -1669,6 +1827,12 @@ class Cond_TrajectoryPreparation:
 		self.tmp_prefix = os.path.join(self.lam_analysis_dir, "cond_pr-nvt_tmp")
 		self.h3o_tmp_prefix = os.path.join(self.lam_analysis_dir, "cond_pr-nvt_h3o_tmp")
 
+		# SO3 sulfur-site unwarpped trajectory, used for MSD / D / conductivity
+		self.so3_unwrapped_pdb = os.path.join(self.lam_analysis_dir, "cond_pr-nvt_so3_unwrapped.pdb")
+
+		self.cpptraj_so3_input = os.path.join(self.lam_analysis_dir, "cpptraj_cond_so3_unwrap.in")
+		self.so3_tmp_prefix = os.path.join(self.lam_analysis_dir, "cond_pr-nvt_so3_tmp")
+
 	def create_last_pdb(self):
 		if os.path.exists(self.last_pdb) and not overwrite:
 			log_message(f"\tCond lambda={self.lam} last PDB already exists. Skipping ambpdb.")
@@ -1759,6 +1923,54 @@ class Cond_TrajectoryPreparation:
 
 		log_message(f"\tCond lambda={self.lam} H3O unwrapped PDB created")
 		return self.h3o_unwrapped_pdb
+		
+	def create_so3_unwrapped_pdb(self, full_system_pdb):
+		if os.path.exists(self.so3_unwrapped_pdb) and not overwrite:
+			log_message(f"\tCond lambda={self.lam} SO3 unwrapped PDB already exists. Skipping cpptraj.")
+			return self.so3_unwrapped_pdb
+		
+		s_indices = get_s_atom_indices_from_first_model(full_system_pdb)
+		mask = "@" + ",".join(str(index + 1) for index in s_indices)
+		
+		for old_file in glob.glob(f"{self.so3_tmp_prefix}*"):
+			os.remove(old_file)
+			
+		with open(self.cpptraj_so3_input, "w") as f:
+			f.write(f"trajin {self.traj_file} {cond_frame_start} {cond_frame_stop} {cond_frame_stride}\n")
+			f.write("autoimage\n")
+			f.write(f"strip !{mask}\n")
+			f.write("unwrap byatom\n")
+			f.write(f"trajout {self.so3_tmp_prefix}.pdb pdb multi\n")
+		
+		cpptraj_command = f"cpptraj -i {self.cpptraj_so3_input} -p {self.prmtop_file}"
+		run_command(cpptraj_command)
+		
+		tmp_files = sorted(
+			glob.glob(f"{self.so3_tmp_prefix}.pdb*"),
+			key=lambda x: int(x.split(".")[-1]) if x.split(".")[-1].isdigit() else 0
+			)
+
+		if len(tmp_files) == 0:
+			raise RuntimeError(
+				"cpptraj did not create SO3 unwrapped PDB files.\n"
+				f"Expected files matching: {self.so3_tmp_prefix}.pdb*\n"
+				f"Check cpptraj input file: {self.cpptraj_so3_input}"
+			)
+
+		with open(self.so3_unwrapped_pdb, "w") as outfile:
+			for pdb_file in tmp_files:
+				with open(pdb_file, "r") as infile:
+					shutil.copyfileobj(infile, outfile)
+		
+		for pdb_file in tmp_files:
+			os.remove(pdb_file)
+		
+		log_message(
+			f"\tCond lambda={self.lam}: SO3 sulfur-site trajectory prepared "
+			f"({len(s_indices)} sites)."
+		)
+		
+		return self.so3_unwrapped_pdb
 
 class Cond_H3OMSDAnalysis:
 	def __init__(self, lam, h3o_unwrapped_pdb, lam_analysis_dir, sample_dt_ps):
@@ -1915,6 +2127,131 @@ class Cond_ConductivityAnalysis:
 
 		return df
 
+class Cond_CollectiveEinsteinAnalysis:
+	def __init__(self, lam, h3o_unwrapped_pdb, so3_unwrapped_pdb, lam_analysis_dir, sample_dt_ps):
+		self.lam = lam
+		self.h3o_unwrapped_pdb = h3o_unwrapped_pdb
+		self.so3_unwrapped_pdb = so3_unwrapped_pdb
+		self.lam_analysis_dir = lam_analysis_dir
+		self.sample_dt_ps = sample_dt_ps
+		
+	def load_charge_site_positions(self):
+		h3o_groups, masses = get_h3o_com_groups_from_first_model(self.h3o_unwrapped_pdb)
+		denominators = masses.sum(axis=1)[:, None]
+		
+		h3o_frames = read(self.h3o_unwrapped_pdb, index=":")
+		so3_frames = read(self.so3_unwrapped_pdb, index=":")
+		
+		if not isinstance(h3o_frames, list):
+			h3o_frames = [h3o_frames]
+			
+		if not isinstance(so3_frames, list):
+			so3_frames = [so3_frames]
+		
+		if len(h3o_frames) != len(so3_frames) or len(h3o_frames) < 2:
+			raise RuntimeError("H3O and SO3 unrwapped trajectories must have matching frame counts >= 2")
+		
+		so3_s_indices = get_s_atom_indices_from_first_model(self.so3_unwrapped_pdb)
+		if len(so3_s_indices) != len(so3_frames[0]):
+			raise RuntimeError("SO3 unwrapped PDB must contain only polymer sulfur sites")
+		
+		num_h3o_atoms = int(h3o_groups.size)
+		num_so3_sites = len(so3_s_indices)
+		
+		h3o_com = []
+		so3_sites = []
+		volumes = []
+		for frame_h3o, frame_so3 in zip(h3o_frames, so3_frames):
+			if len(frame_h3o) != num_h3o_atoms:
+				raise RuntimeError("H3O atom count differs between unwrapped PDB frames")
+			if len(frame_so3) != num_so3_sites:
+				raise RuntimeError("SO3 sulfur-site count differs between PDB frames")
+			
+			com = (np.sum(frame_h3o.positions[h3o_groups] * masses[:, :, None], axis=1) / denominators)
+			h3o_com.append(com)
+			so3_sites.append(np.asarray(frame_so3.positions, dtype=float))
+			volumes.append(float(frame_h3o.get_volume()))
+		
+		h3o_com = np.asarray(h3o_com, dtype=float)
+		so3_sites = np.asarray(so3_sites, dtype=float)
+		volumes = np.asarray(volumes, dtype=float)
+		
+		if so3_sites.ndim != 3 or so3_sites.shape[2] != 3:
+			raise RuntimeError("SO3 site coordinates are not a consistent 3D array")
+		
+		if h3o_com.shape[1] != so3_sites.shape[1]:
+			raise RuntimeError(
+				f"Expected electroneutral +1/-1 charge-site counts. Found {h3o_com.shape[1]} H3O(+) and"
+				f"{so3_sites.shape[1]} SO3(-) sites. Check the polymer S selection and conductivity-system construction."
+			)
+		
+		if not np.isfinite(volumes).all() or np.any(volumes <= 0):
+			raise RuntimeError("Missing, invalid, or non-positive unit-cell volume in H3O PDB.")
+		
+		if not (np.isfinite(h3o_com).all() and np.isfinite(so3_sites).all()):
+			raise RuntimeError("Non-finite unwrapped charge-site positions.")
+		
+		return h3o_com, so3_sites, float(volumes.mean())
+
+	def calculate_conductivity(self, legacy_conductivity_df):
+		h3o, so3, volume_mean_A3 = self.load_charge_site_positions()
+		sample_dt_ps = self.sample_dt_ps
+		
+		displacement_df, charge_msd_df = calculate_collective_charge_msd(h3o, so3, sample_dt_ps)
+		
+		fit = fit_collective_charge_msd(charge_msd_df, volume_mean_A3, cond_temperature_K, msd_fit_start_ps, msd_fit_end_ps)
+		
+		self_plus = fit_charge_site_self_diffusion(h3o, sample_dt_ps, msd_fit_start_ps, msd_fit_end_ps)
+		self_minus = fit_charge_site_self_diffusion(so3, sample_dt_ps, msd_fit_start_ps, msd_fit_end_ps)
+		
+		self_df = pd.DataFrame([
+			{"species": "H3O_COM", "charge_number": +1, **self_plus},
+			{"species": "SO3_S_site", "charge_number": -1, **self_minus},
+		])
+		
+		volume_m3 = volume_mean_A3 * angstrom3_to_m3
+		ne_factor = (elementary_charge_C**2 / (boltzmann_J_K * cond_temperature_K * volume_m3))
+		sigma_ne_all = ne_factor * (self_plus["num_sites"] * self_plus["D_total_m2_s"] + self_minus["num_sites"] * self_minus["D_total_m2_s"])
+		
+		sigma_e = fit["sigma_E_S_m"]
+		sigma_corr = sigma_e - sigma_ne_all
+		f_corr = (sigma_e / sigma_ne_all if sigma_ne_all > 0 else np.nan)
+		
+		legacy_sigma = float(legacy_conductivity_df.loc[0, "sigma_S_m"])
+		
+		row = {
+			"lambda": self.lam,
+			"num_h3o": self_plus["num_sites"],
+			"num_so3": self_minus["num_sites"],
+			"temperature_K": cond_temperature_K,
+			"volume_A3": volume_mean_A3,
+			"volume_m3": volume_m3,
+			"h3o_center_method": "mass_weighted_COM",
+			"so3_center_method": "polymer_sulfur_site",
+			**fit,
+			"sigma_E_S_cm": sigma_e / 100.0,
+			"sigma_NE_all_S_m": sigma_ne_all,
+			"sigma_NE_all_S_cm": sigma_ne_all / 100.0,
+			"sigma_corr_S_m": sigma_corr,
+			"sigma_corr_S_cm": sigma_corr / 100.0,
+			"f_corr": f_corr,
+			"sigma_NE_H3O_legacy_S_m": legacy_sigma,
+		}
+		
+		conductivity_df = pd.DataFrame([row])
+		
+		displacement_df.to_csv(os.path.join(self.lam_analysis_dir, "collective_charge_displacement.csv"), index=False)
+		charge_msd_df.to_csv(os.path.join(self.lam_analysis_dir, "collective_charge_msd.csv"), index=False)
+		self_df.to_csv(os.path.join(self.lam_analysis_dir, "collective_self_diffusion.csv"), index=False)
+		conductivity_df.to_csv(os.path.join(self.lam_analysis_dir, "collective_conductivity.csv"), index=False)
+		
+		log_message(
+			f"\tCond lambda={self.lam}: collective Einstein conductivity sigma_E = {sigma_e:.6e} S/m,"
+			f"sigma_NE(all sites) = {sigma_ne_all:.6e} S/m, f_corr = {f_corr:.4f}"
+		)
+		
+		return conductivity_df
+
 class Cond_ResidenceAnalysis:
 	def __init__(self, lam, sampled_pdb, lam_analysis_dir, sample_dt_ps):
 		self.lam = lam
@@ -2010,7 +2347,8 @@ class Cond_SummaryWriter:
 		conductivity_df,
 		msdc_df,
 		eta_df,
-		residence_summary
+		residence_summary,
+		collective_conductivity_df=None
 	):
 		row = {
 			"system_tag": self.system_tag,
@@ -2047,6 +2385,11 @@ class Cond_SummaryWriter:
 			for col in residence_summary.columns:
 				if col != "lambda":
 					row[col] = residence_summary.loc[0, col]
+
+		if collective_conductivity_df is not None and len(collective_conductivity_df) > 0:
+			for col in collective_conductivity_df.columns:
+				if col != "lambda":
+					row[f"collective_{col}"] = collective_conductivity_df.loc[0, col]
 
 		df = pd.DataFrame([row])
 
@@ -2198,15 +2541,21 @@ def run_cond_analysis_workflow():
 		# H3O-only unwrapped trajectory for MSD / D / conductivity
 		h3o_unwrapped_pdb = traj_prep.create_h3o_unwrapped_pdb()
 
+		# SO3 unwrapped trajectory for collective conductivity
+		so3_unwrapped_pdb = None
+		if run_collective_einstein:
+			so3_unwrapped_pdb = traj_prep.create_so3_unwrapped_pdb(last_pdb)
+
 		msd_analysis = Cond_H3OMSDAnalysis(lam, h3o_unwrapped_pdb, lam_analysis_dir, sample_dt_ps)
 		msd_df, diffusion_df, msdc_df, eta_df, num_h3o, volume_mean_A3 = msd_analysis.calculate_msd()
 
 		conductivity_analysis = Cond_ConductivityAnalysis(lam, lam_analysis_dir)
-		conductivity_df = conductivity_analysis.calculate_conductivity(
-			diffusion_df,
-			num_h3o,
-			volume_mean_A3
-		)
+		conductivity_df = conductivity_analysis.calculate_conductivity(diffusion_df, num_h3o, volume_mean_A3)
+
+		collective_conductivity_df = None
+		if run_collective_einstein:
+			collective_analysis = Cond_CollectiveEinsteinAnalysis(lam, h3o_unwrapped_pdb, so3_unwrapped_pdb, lam_analysis_dir, sample_dt_ps)
+			collective_conductivity_df = collective_analysis.calculate_conductivity(conductivity_df)
 
 		residence_analysis = Cond_ResidenceAnalysis(lam, sampled_pdb, lam_analysis_dir, sample_dt_ps)
 		residence_df, residence_summary = residence_analysis.calculate_residence()
@@ -2218,7 +2567,8 @@ def run_cond_analysis_workflow():
 			conductivity_df,
 			msdc_df,
 			eta_df,
-			residence_summary
+			residence_summary,
+			collective_conductivity_df=collective_conductivity_df
 		)
 
 		all_summaries.append(summary)
